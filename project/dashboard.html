@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Carbon emissions</title>
+  <style>
+    body{margin:0;background:#f4f7f5;color:#1c2b24;font:15px Arial,sans-serif}
+    main{max-width:980px;margin:40px auto;padding:0 20px}
+    h1{margin:0 0 8px;font-size:30px}
+    p{margin:0;color:#66756c}
+    header{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:24px}
+    .filters{display:flex;align-items:center;gap:8px}
+    select,button{padding:9px 11px;border:1px solid #d5dfd8;border-radius:6px;background:#fff;color:#1c2b24;font:inherit}
+    button{cursor:pointer}
+    .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+    .card,section{background:#fff;border:1px solid #e1e9e3;border-radius:9px;padding:18px}
+    .label{font-size:13px;color:#66756c}
+    .number{display:block;margin-top:8px;font-size:28px;font-weight:700}
+    .charts{display:grid;grid-template-columns:1.5fr 1fr;gap:14px}
+    h2{margin:0 0 14px;font-size:17px}
+    svg{width:100%;height:250px;display:block;overflow:visible}
+    .status{margin-top:16px;font-size:13px;color:#66756c}
+    .error{color:#a7352b}
+    @media(max-width:650px){main{margin:24px auto}.header{align-items:flex-start}header{align-items:flex-start;flex-direction:column}.filters{width:100%}.filters select{flex:1}.charts{grid-template-columns:1fr}.cards{gap:9px}.card,section{padding:14px}.number{font-size:23px}}
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Carbon emissions</h1>
+        <p>Emissions by country, month, and sector</p>
+      </div>
+      <div class="filters">
+        <select id="country" aria-label="Select country" disabled><option>Loading…</option></select>
+        <button id="choose" type="button">Open CSV</button>
+        <input id="file" type="file" accept=".csv,text/csv" hidden>
+      </div>
+    </header>
+
+    <div class="cards">
+      <div class="card">
+        <span class="label">Total emissions</span>
+        <strong class="number" id="total">—</strong>
+      </div>
+      <div class="card">
+        <span class="label">Monthly average</span>
+        <strong class="number" id="average">—</strong>
+      </div>
+    </div>
+
+    <div class="charts">
+      <section>
+        <h2>Monthly emissions</h2>
+        <svg id="trend" role="img" aria-label="Monthly emissions line chart"></svg>
+      </section>
+      <section>
+        <h2>Emissions by sector</h2>
+        <svg id="sectors" role="img" aria-label="Emissions by sector bar chart"></svg>
+      </section>
+    </div>
+    <div id="status" class="status" role="status" aria-live="polite">Loading carbon_emmisions_data.csv…</div>
+  </main>
+  <script>
+    const data = new Map();
+    const countrySelect = document.getElementById("country");
+    const status = document.getElementById("status");
+    const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+    const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+
+    function parseRow(line) {
+      const fields = [];
+      let value = "", quoted = false;
+      for (let i = 0; i < line.length; i++) {
+        const char = line[i];
+        if (char === '"') {
+          if (quoted && line[i + 1] === '"') { value += '"'; i++; }
+          else quoted = !quoted;
+        } else if (char === "," && !quoted) { fields.push(value); value = ""; }
+        else value += char;
+      }
+      fields.push(value);
+      return fields;
+    }
+
+    function addRow(fields) {
+      if (fields.length < 4) return;
+      const [country, date, sector, rawValue] = fields;
+      const parts = date.trim().split("/");
+      const value = Number(rawValue);
+      if (!country || parts.length !== 3 || !sector || !Number.isFinite(value)) return;
+      const month = `${parts[2]}-${parts[1].padStart(2, "0")}`;
+      if (!/^\d{4}-\d{2}$/.test(month)) return;
+      if (!data.has(country)) data.set(country, { months: new Map(), sectors: new Map() });
+      const record = data.get(country);
+      record.months.set(month, (record.months.get(month) || 0) + value);
+      record.sectors.set(sector, (record.sectors.get(sector) || 0) + value);
+    }
+
+    async function loadCsv(stream, size = 0) {
+      data.clear();
+      status.className = "status";
+      status.textContent = "Reading CSV…";
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let rest = "", header = true, rows = 0, bytes = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        const lines = (rest + decoder.decode(value, { stream: true })).split(/\r?\n/);
+        rest = lines.pop();
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          if (header) { header = false; continue; }
+          addRow(parseRow(line));
+          rows++;
+        }
+        if (size) status.textContent = `Reading CSV… ${Math.min(99, Math.floor(bytes / size * 100))}%`;
+      }
+      rest += decoder.decode();
+      if (rest.trim() && !header) { addRow(parseRow(rest)); rows++; }
+      if (!data.size) throw new Error("No usable data found. Select a CSV with country, date, sector, and value columns.");
+
+      const countries = [...data.keys()].sort();
+      countrySelect.replaceChildren(...countries.map(name => new Option(name, name)));
+      countrySelect.value = countries.includes("WORLD") ? "WORLD" : countries[0];
+      countrySelect.disabled = false;
+      draw();
+      status.textContent = `${number.format(rows)} records loaded`;
+    }
+
+    function makeSvg(svg, height = 250) {
+      const width = Math.max(280, Math.round(svg.clientWidth));
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.replaceChildren();
+      return { width, height };
+    }
+
+    function node(name, attrs = {}, text = "") {
+      const el = document.createElementNS("http://www.w3.org/2000/svg", name);
+      for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+      if (text) el.textContent = text;
+      return el;
+    }
+
+    function drawTrend(entries) {
+      const svg = document.getElementById("trend");
+      const { width, height } = makeSvg(svg);
+      if (!entries.length) return;
+      const pad = { left: 44, right: 8, top: 12, bottom: 30 };
+      const plotW = width - pad.left - pad.right, plotH = height - pad.top - pad.bottom;
+      const max = Math.max(...entries.map(([, v]) => v)) || 1;
+      for (let i = 0; i <= 3; i++) {
+        const y = pad.top + plotH * (1 - i / 3), value = max * i / 3;
+        svg.append(node("line", { x1: pad.left, x2: width - pad.right, y1: y, y2: y, stroke: "#e7ede8" }));
+        svg.append(node("text", { x: pad.left - 6, y: y + 4, "text-anchor": "end", fill: "#718078", "font-size": 10 }, compact.format(value)));
+      }
+      const points = entries.map(([month, value], i) => ({
+        month, value,
+        x: pad.left + (entries.length === 1 ? plotW / 2 : i * plotW / (entries.length - 1)),
+        y: pad.top + plotH * (1 - value / max)
+      }));
+      svg.append(node("polyline", {
+        points: points.map(p => `${p.x},${p.y}`).join(" "),
+        fill: "none", stroke: "#16805b", "stroke-width": 2.5, "stroke-linejoin": "round"
+      }));
+      const step = Math.max(1, Math.ceil(points.length / 5));
+      points.forEach((p, i) => {
+        if (i % step !== 0 && i !== points.length - 1) return;
+        const [year, month] = p.month.split("-");
+        svg.append(node("text", {
+          x: p.x, y: height - 7,
+          "text-anchor": i === 0 ? "start" : i === points.length - 1 ? "end" : "middle",
+          fill: "#718078", "font-size": 10
+        }, new Date(Number(year), Number(month) - 1).toLocaleDateString(undefined, { month: "short", year: "2-digit" })));
+      });
+    }
+
+    function drawSectors(entries) {
+      const svg = document.getElementById("sectors");
+      const { width } = makeSvg(svg);
+      const sorted = [...entries].sort((a, b) => b[1] - a[1]);
+      const max = sorted[0]?.[1] || 1, left = Math.min(150, width * .42);
+      sorted.forEach(([name, value], index) => {
+        const y = 16 + index * 36;
+        svg.append(
+          node("text", { x: left - 8, y: y + 13, "text-anchor": "end", fill: "#536158", "font-size": 11 }, name),
+          node("rect", { x: left, y, width: width - left - 50, height: 17, rx: 4, fill: "#edf3ef" }),
+          node("rect", { x: left, y, width: (width - left - 50) * value / max, height: 17, rx: 4, fill: "#278c67" }),
+          node("text", { x: width - 43, y: y + 13, fill: "#536158", "font-size": 10 }, compact.format(value))
+        );
+      });
+    }
+
+    function draw() {
+      const record = data.get(countrySelect.value);
+      if (!record) return;
+      const months = [...record.months.entries()].sort(([a], [b]) => a.localeCompare(b));
+      const total = months.reduce((sum, [, value]) => sum + value, 0);
+      document.getElementById("total").textContent = number.format(total);
+      document.getElementById("average").textContent = number.format(total / (months.length || 1));
+      drawTrend(months);
+      drawSectors(record.sectors);
+    }
+
+    countrySelect.addEventListener("change", draw);
+    window.addEventListener("resize", draw);
+    document.getElementById("choose").addEventListener("click", () => document.getElementById("file").click());
+    document.getElementById("file").addEventListener("change", async event => {
+      const file = event.target.files[0];
+      if (!file) return;
+      try { await loadCsv(file.stream(), file.size); }
+      catch (error) { status.className = "status error"; status.textContent = error.message; }
+    });
+
+    fetch("./carbon_emmisions_data.csv")
+      .then(response => {
+        if (!response.ok || !response.body) throw new Error("Automatic CSV loading unavailable. Use Open CSV to select the data file.");
+        return loadCsv(response.body, Number(response.headers.get("content-length")) || 0);
+      })
+      .catch(error => {
+        status.className = "status error";
+        status.textContent = error.message;
+      });
+  </script>
+</body>
+</html>
